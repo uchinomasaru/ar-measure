@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AR 2点間距離計測</title>
+  <title>AR 2点間距離計測（スキャン可視化版）</title>
   <style>
     body {
       margin: 0;
@@ -23,13 +23,27 @@
       padding: 24px 16px;
       box-sizing: border-box;
     }
+    .header-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 8px;
+    }
     #status {
-      background: rgba(0, 0, 0, 0.7);
+      background: rgba(0, 0, 0, 0.75);
       padding: 12px 20px;
       border-radius: 12px;
-      font-size: 18px;
+      font-size: 17px;
       font-weight: bold;
       text-align: center;
+    }
+    #legend {
+      display: none;
+      background: rgba(0, 0, 0, 0.65);
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 13px;
+      color: #e0e0e0;
     }
     .controls {
       pointer-events: auto;
@@ -37,7 +51,7 @@
       gap: 12px;
     }
     button {
-      padding: 14px 24px;
+      padding: 14px 22px;
       font-size: 16px;
       font-weight: bold;
       border: none;
@@ -49,6 +63,11 @@
       color: #fff;
     }
     #reset-btn {
+      background: #5f6368;
+      color: #fff;
+      display: none;
+    }
+    #end-btn {
       background: #e53935;
       color: #fff;
       display: none;
@@ -64,10 +83,14 @@
 </head>
 <body>
   <div id="overlay">
-    <div id="status">「ARを開始」を押してください</div>
+    <div class="header-box">
+      <div id="status">「ARを開始」を押してください</div>
+      <div id="legend">網掛け：未スキャン ／ クリア：スキャン済み</div>
+    </div>
     <div class="controls">
       <button id="start-btn">ARを開始</button>
       <button id="reset-btn">リセット</button>
+      <button id="end-btn">スキャン終了</button>
     </div>
   </div>
 
@@ -75,13 +98,16 @@
     import * as THREE from 'three';
 
     const statusEl = document.getElementById('status');
+    const legendEl = document.getElementById('legend');
     const startBtn = document.getElementById('start-btn');
     const resetBtn = document.getElementById('reset-btn');
+    const endBtn = document.getElementById('end-btn');
     const overlayEl = document.getElementById('overlay');
 
     // UIボタンのタップがAR空間のタップとして誤認識されないようにする
-    resetBtn.addEventListener('beforexrselect', (e) => e.preventDefault());
-    startBtn.addEventListener('beforexrselect', (e) => e.preventDefault());
+    [startBtn, resetBtn, endBtn].forEach((btn) => {
+      btn.addEventListener('beforexrselect', (e) => e.preventDefault());
+    });
 
     // Three.js 基本セットアップ
     const scene = new THREE.Scene();
@@ -95,18 +121,112 @@
     const light = new THREE.HemisphereLight(0xffffff, 0xbbbbff, 1);
     scene.add(light);
 
-    // 床・壁を検知した位置に表示する照準リング（レティクル）
+    // ------------------------------------------------------------
+    // 1. 未スキャン領域を覆う全画面の網掛け（ハッチング）レイヤー
+    //    スキャン済み平面が深度バッファに書き込まれた場所だけ切り抜かれる
+    // ------------------------------------------------------------
+    const hatchMaterial = new THREE.ShaderMaterial({
+      transparent: true,
+      depthTest: true,
+      depthWrite: false,
+      vertexShader: `
+        void main() {
+          gl_Position = vec4(position.xy, 0.9999, 1.0);
+        }
+      `,
+      fragmentShader: `
+        void main() {
+          float stripe = mod(gl_FragCoord.x + gl_FragCoord.y, 16.0);
+          float isLine = step(stripe, 3.0);
+          vec3 color = mix(vec3(0.05, 0.08, 0.12), vec3(0.85, 0.92, 1.0), isLine);
+          float alpha = mix(0.32, 0.55, isLine);
+          gl_FragColor = vec4(color, alpha);
+        }
+      `
+    });
+    const hatchQuad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2), hatchMaterial);
+    hatchQuad.frustumCulled = false;
+    hatchQuad.renderOrder = 2;
+    hatchQuad.visible = false;
+    scene.add(hatchQuad);
+
+    // スキャン済み領域を深度バッファへ書き込むための透明マスク用マテリアル
+    const scannedMaskMaterial = new THREE.MeshBasicMaterial({
+      colorWrite: false,
+      depthWrite: true,
+      depthTest: true,
+      side: THREE.DoubleSide
+    });
+
+    // スキャン済み領域の境界線マテリアル
+    const scannedOutlineMaterial = new THREE.LineBasicMaterial({
+      color: 0x00ff88,
+      transparent: true,
+      opacity: 0.75,
+      depthTest: false
+    });
+
+    // 平面検知データの管理
+    const detectedPlaneMap = new Map();
+    const fallbackGroup = new THREE.Group();
+    const fallbackPositions = [];
+    const fallbackDiscGeo = new THREE.CircleGeometry(0.25, 20).rotateX(-Math.PI / 2);
+    scene.add(fallbackGroup);
+
+    function createPlaneMeshes(polygon) {
+      const shape = new THREE.Shape();
+      polygon.forEach((pt, idx) => {
+        if (idx === 0) shape.moveTo(pt.x, -pt.z);
+        else shape.lineTo(pt.x, -pt.z);
+      });
+      shape.closePath();
+
+      const maskGeo = new THREE.ShapeGeometry(shape);
+      maskGeo.rotateX(-Math.PI / 2);
+      const maskMesh = new THREE.Mesh(maskGeo, scannedMaskMaterial);
+      maskMesh.matrixAutoUpdate = false;
+      maskMesh.renderOrder = 1;
+
+      const outlinePoints = polygon.map((pt) => new THREE.Vector3(pt.x, 0.002, pt.z));
+      const outlineGeo = new THREE.BufferGeometry().setFromPoints(outlinePoints);
+      const outline = new THREE.LineLoop(outlineGeo, scannedOutlineMaterial);
+      outline.matrixAutoUpdate = false;
+      outline.renderOrder = 3;
+
+      return { maskMesh, outline };
+    }
+
+    function clearScannedPlanes() {
+      detectedPlaneMap.forEach((entry) => {
+        scene.remove(entry.maskMesh);
+        scene.remove(entry.outline);
+        entry.maskMesh.geometry.dispose();
+        entry.outline.geometry.dispose();
+      });
+      detectedPlaneMap.clear();
+
+      while (fallbackGroup.children.length > 0) {
+        fallbackGroup.remove(fallbackGroup.children[0]);
+      }
+      fallbackPositions.length = 0;
+    }
+
+    // ------------------------------------------------------------
+    // 2. 照準リング（レティクル）と計測ロジック
+    // ------------------------------------------------------------
     const reticle = new THREE.Mesh(
       new THREE.RingGeometry(0.03, 0.04, 32).rotateX(-Math.PI / 2),
-      new THREE.MeshBasicMaterial({ color: 0x00ff88 })
+      new THREE.MeshBasicMaterial({ color: 0x00ff88, depthTest: false })
     );
     reticle.matrixAutoUpdate = false;
+    reticle.renderOrder = 4;
     reticle.visible = false;
     scene.add(reticle);
 
-    // 計測用の状態管理
+    let currentSession = null;
     let points = [];
     let visuals = [];
+    let lastResultText = '';
     let hitTestSource = null;
     let hitTestSourceRequested = false;
 
@@ -114,53 +234,60 @@
       visuals.forEach((obj) => scene.remove(obj));
       visuals = [];
       points = [];
-      statusEl.textContent = '1点目をタップしてください';
+      statusEl.textContent = 'スキャン済み（クリア）の部分で1点目をタップ';
     }
 
     resetBtn.addEventListener('click', clearMeasurement);
+
+    // 「スキャン終了」ボタンでARセッションを終了
+    endBtn.addEventListener('click', async () => {
+      if (currentSession) {
+        await currentSession.end();
+      }
+    });
 
     // 画面タップ時の処理（3D座標の取得と距離計算）
     const controller = renderer.xr.getController(0);
     controller.addEventListener('select', () => {
       if (!reticle.visible) return;
 
-      // すでに2点計測済みならリセットして新しい計測を開始
       if (points.length === 2) {
         clearMeasurement();
       }
 
-      // レティクルの3D座標を取得
       const pos = new THREE.Vector3().setFromMatrixPosition(reticle.matrix);
       points.push(pos);
 
-      // タップ位置にマーカー（球体）を配置
       const marker = new THREE.Mesh(
         new THREE.SphereGeometry(0.012, 16, 16),
-        new THREE.MeshBasicMaterial({ color: 0xffeb3b })
+        new THREE.MeshBasicMaterial({ color: 0xffeb3b, depthTest: false })
       );
       marker.position.copy(pos);
+      marker.renderOrder = 4;
       scene.add(marker);
       visuals.push(marker);
 
       if (points.length === 1) {
         statusEl.textContent = '2点目をタップしてください';
       } else if (points.length === 2) {
-        // 2点間に3Dの線を描画
         const lineGeo = new THREE.BufferGeometry().setFromPoints(points);
-        const lineMat = new THREE.LineBasicMaterial({ color: 0xffffff });
+        const lineMat = new THREE.LineBasicMaterial({ color: 0xffffff, depthTest: false });
         const line = new THREE.Line(lineGeo, lineMat);
+        line.renderOrder = 4;
         scene.add(line);
         visuals.push(line);
 
-        // 3次元空間上の直線距離を計算（WebXRの単位はメートル）
         const distMeters = points[0].distanceTo(points[1]);
         const distCm = (distMeters * 100).toFixed(1);
-        statusEl.textContent = `距離: ${distCm} cm (${distMeters.toFixed(2)} m)`;
+        lastResultText = `${distCm} cm (${distMeters.toFixed(2)} m)`;
+        statusEl.textContent = `距離: ${lastResultText}`;
       }
     });
     scene.add(controller);
 
-    // ARセッションの開始
+    // ------------------------------------------------------------
+    // 3. ARセッション開始・終了
+    // ------------------------------------------------------------
     startBtn.addEventListener('click', async () => {
       if (!navigator.xr) {
         statusEl.textContent = 'このブラウザはWebXRに対応していません';
@@ -176,17 +303,31 @@
       try {
         const session = await navigator.xr.requestSession('immersive-ar', {
           requiredFeatures: ['hit-test'],
-          optionalFeatures: ['dom-overlay'],
+          optionalFeatures: ['plane-detection', 'dom-overlay'],
           domOverlay: { root: overlayEl }
         });
 
+        currentSession = session;
+        lastResultText = '';
+
         session.addEventListener('end', () => {
+          currentSession = null;
           hitTestSourceRequested = false;
           hitTestSource = null;
           reticle.visible = false;
+          hatchQuad.visible = false;
+          clearScannedPlanes();
+          visuals.forEach((obj) => scene.remove(obj));
+          visuals = [];
+          points = [];
+
           startBtn.style.display = 'inline-block';
           resetBtn.style.display = 'none';
-          statusEl.textContent = '「ARを開始」を押してください';
+          endBtn.style.display = 'none';
+          legendEl.style.display = 'none';
+          statusEl.textContent = lastResultText
+            ? `スキャン終了（最終計測: ${lastResultText}）`
+            : 'スキャンを終了しました';
         });
 
         renderer.xr.setReferenceSpaceType('local');
@@ -194,19 +335,67 @@
 
         startBtn.style.display = 'none';
         resetBtn.style.display = 'inline-block';
+        endBtn.style.display = 'inline-block';
+        legendEl.style.display = 'block';
+        hatchQuad.visible = true;
         clearMeasurement();
-        statusEl.textContent = 'カメラをゆっくり動かして床や壁を認識させてください';
+        statusEl.textContent = 'カメラを動かして網掛けを消してください';
       } catch (err) {
         statusEl.textContent = 'ARの起動に失敗しました: ' + err.message;
       }
     });
 
-    // 毎フレームの描画・平面検知（Hit Test）ループ
+    // ------------------------------------------------------------
+    // 4. 毎フレームの描画・平面検知・Hit Testループ
+    // ------------------------------------------------------------
     renderer.setAnimationLoop((timestamp, frame) => {
       if (frame) {
         const referenceSpace = renderer.xr.getReferenceSpace();
         const session = renderer.xr.getSession();
 
+        // 平面検知（plane-detection）でスキャン済み領域を更新
+        let hasDetectedPlanes = false;
+        if (frame.detectedPlanes && frame.detectedPlanes.size > 0) {
+          hasDetectedPlanes = true;
+          if (fallbackGroup.visible) fallbackGroup.visible = false;
+
+          // 消えた平面を削除
+          for (const [plane, entry] of detectedPlaneMap.entries()) {
+            if (!frame.detectedPlanes.has(plane)) {
+              scene.remove(entry.maskMesh);
+              scene.remove(entry.outline);
+              entry.maskMesh.geometry.dispose();
+              entry.outline.geometry.dispose();
+              detectedPlaneMap.delete(plane);
+            }
+          }
+
+          // 新規・更新された平面を反映
+          frame.detectedPlanes.forEach((plane) => {
+            const pose = frame.getPose(plane.planeSpace, referenceSpace);
+            if (!pose) return;
+
+            let entry = detectedPlaneMap.get(plane);
+            if (!entry || entry.lastChangedTime !== plane.lastChangedTime) {
+              if (entry) {
+                scene.remove(entry.maskMesh);
+                scene.remove(entry.outline);
+                entry.maskMesh.geometry.dispose();
+                entry.outline.geometry.dispose();
+              }
+              const meshes = createPlaneMeshes(plane.polygon);
+              scene.add(meshes.maskMesh);
+              scene.add(meshes.outline);
+              entry = { ...meshes, lastChangedTime: plane.lastChangedTime };
+              detectedPlaneMap.set(plane, entry);
+            }
+
+            entry.maskMesh.matrix.fromArray(pose.transform.matrix);
+            entry.outline.matrix.fromArray(pose.transform.matrix);
+          });
+        }
+
+        // Hit Test（照準リングの位置更新）
         if (!hitTestSourceRequested) {
           session.requestReferenceSpace('viewer').then((viewerSpace) => {
             session.requestHitTestSource({ space: viewerSpace }).then((source) => {
@@ -224,6 +413,21 @@
             if (pose) {
               reticle.visible = true;
               reticle.matrix.fromArray(pose.transform.matrix);
+
+              // 平面検知が未取得の端末向けフォールバック（ヒット地点の網掛けを消す）
+              if (!hasDetectedPlanes && fallbackPositions.length < 150) {
+                fallbackGroup.visible = true;
+                const hitPos = new THREE.Vector3().setFromMatrixPosition(reticle.matrix);
+                const tooClose = fallbackPositions.some((p) => p.distanceTo(hitPos) < 0.18);
+                if (!tooClose) {
+                  const stamp = new THREE.Mesh(fallbackDiscGeo, scannedMaskMaterial);
+                  stamp.matrixAutoUpdate = false;
+                  stamp.matrix.fromArray(pose.transform.matrix);
+                  stamp.renderOrder = 1;
+                  fallbackGroup.add(stamp);
+                  fallbackPositions.push(hitPos);
+                }
+              }
             }
           } else {
             reticle.visible = false;
@@ -241,3 +445,4 @@
   </script>
 </body>
 </html>
+
